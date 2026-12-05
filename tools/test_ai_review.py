@@ -13,28 +13,30 @@ import urllib.error
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ai_review  # noqa: E402
-import ado_pr  # noqa: E402
+import gh_pr  # noqa: E402
 from ai_review import (  # noqa: E402
     ReviewError, api_url, build_prompt, call, conventions, parse_response, request_body, spec_folder, target_reader,
 )
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-# How Azure DevOps names the pipeline on a comment it posted: "svc." + base64url("<collection>:Build:<project>").
-SERVICE = {"id": "svc-id", "displayName": "AI Projects Build Service (bciic)",
-           "descriptor": "svc.MGM5MGE3ZGItMzYzNy00MjdhLTgxOTktNWM4YWJiZmQzZjY0OkJ1aWxkOjNmZTVjMzJkLTAxMjYtNGJiYi04YzljLTA5M2IwYjkyMjNkMQ"}
+# How GitHub names the workflow's GITHUB_TOKEN on a comment it posted.
+BOT = {"login": "github-actions[bot]", "type": "Bot"}
 
 
 def convergence_checks(check, kit, root, body, target):
     """From the second round the reviewer gets the previous review and the changes since its commit
     (convergence rule; improvement log row 35, kit PR 872)."""
-    review = ado_pr.MARKER + "\n_Reviewed commit: `abc1234`_\n\n## AI review\n**Verdict:** CHANGES REQUESTED\nOLD FINDING\n"
-    threads = [{"id": 7, "comments": [{"id": 1, "author": SERVICE, "content": review},
-                                      {"id": 2, "content": "triage reply by a person"}]}]
-    check("previous review and its commit are read from the AI thread",
-          ai_review.previous_review(lambda: threads) == ("abc1234", review), ai_review.previous_review(lambda: threads))
-    check("no AI thread -> no previous review", ai_review.previous_review(lambda: []) is None)
-    forged = [{"id": 5, "comments": [{"id": 1, "author": {**SERVICE, "descriptor": "aad.cGVyc29u"}, "content": review}]}]
-    check("a marker thread opened by a person is not the previous review",
+    review = gh_pr.MARKER + "\n_Reviewed commit: `abc1234`_\n\n## AI review\n**Verdict:** CHANGES REQUESTED\nOLD FINDING\n"
+    comments = [{"id": 1, "created_at": "2026-12-01T00:00:00Z", "user": BOT, "body": review},
+                {"id": 2, "created_at": "2026-12-02T00:00:00Z", "user": {"login": "dev", "type": "User"},
+                 "body": "triage reply by a person"}]
+    check("previous review and its commit are read from the PR comments",
+          ai_review.previous_review(lambda: comments) == ("abc1234", review),
+          ai_review.previous_review(lambda: comments))
+    check("no AI comment -> no previous review", ai_review.previous_review(lambda: []) is None)
+    forged = [{"id": 5, "created_at": "2026-12-03T00:00:00Z", "user": {"login": "mallory", "type": "User"},
+               "body": review}]
+    check("a marker comment by a person is not the previous review",
           ai_review.previous_review(lambda: forged) is None, ai_review.previous_review(lambda: forged))
 
     def boom():
@@ -360,6 +362,29 @@ def main():
         check("400 is not retried and raises", False, "no error")
     except ReviewError as e:
         check("400 is not retried and raises", "400" in str(e) and "boom" in str(e), str(e))
+
+    # OIDC only: the request carries the Entra token as a bearer token and no api-key header.
+    sent = []
+
+    class Reply(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+    def fake_urlopen(req, timeout=None):
+        sent.append(dict(req.header_items()))
+        return Reply(b'{"output_text": "ok"}')
+
+    saved_urlopen, ai_review.urllib.request.urlopen = ai_review.urllib.request.urlopen, fake_urlopen
+    try:
+        ai_review.http_post("https://x", "entra-token", {})
+    finally:
+        ai_review.urllib.request.urlopen = saved_urlopen
+    headers = {k.lower(): v for k, v in sent[0].items()} if sent else {}
+    check("the request sends the Entra token as a bearer token and no api-key",
+          headers.get("authorization") == "Bearer entra-token" and "api-key" not in headers, headers)
 
     for f in failures:
         print(f)

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """AI review of a pull request with an Azure OpenAI deployment (stdlib only). Run by the ai_review job in
-pipeline.yml from the trusted kit checkout; the result is posted by `ado_pr.py comment` and enforced by
-`ado_pr.py verdict`.
+the reusable workflow (.github/workflows/pipeline.yml) from the trusted ainative-pipelines checkout; the result
+is posted by `gh_pr.py comment` and `gh_pr.py status`. GitHub copy of AINativePipelines' ai_review.py: the same
+review, authenticated with an Entra token (OIDC, no stored key) and reading the previous review from the PR's
+comments.
 
 One request. Instructions come only from the kit (--kit): ai-review-prompt.md + review/code-reviewer.md +
 review/security-reviewer.md, so a PR cannot rewrite how it is reviewed. Input (untrusted data): the repo
@@ -13,7 +15,9 @@ changed files that no longer fit are left out and the input says so; the model i
 
 Usage: ai_review.py --kit <kit dir> --target <branch> --pr-body <file> --out <review.md> [--max-chars N]
 Env:   AZURE_OPENAI_ENDPOINT (https://<resource>.openai.azure.com; /openai/v1 suffix optional),
-       AZURE_OPENAI_DEPLOYMENT, AZURE_OPENAI_API_KEY, AZURE_OPENAI_API = responses (default) | chat"""
+       AZURE_OPENAI_DEPLOYMENT, AZURE_OPENAI_AD_TOKEN (Entra token for https://cognitiveservices.azure.com, from
+       azure/login by OIDC), AZURE_OPENAI_API = responses (default) | chat;
+       PR_NUMBER and PR_HEAD_SHA (with gh_pr's GH_TOKEN and GITHUB_REPOSITORY) for the previous review"""
 
 import argparse
 import json
@@ -223,7 +227,7 @@ def previous_review(fetch_threads):
 
     ``fetch_threads`` returns the PR's comment threads. Any failure (no token, no network, no thread, no commit
     line) means a full review, as on the first round."""
-    from ado_pr import latest_review  # kit tool next to this file; imported here so its env is read lazily
+    from gh_pr import latest_review  # kit tool next to this file; imported here so its env is read lazily
 
     try:
         text = latest_review(fetch_threads())
@@ -374,10 +378,11 @@ def parse_response(api, data):
     return text
 
 
-def http_post(url, key, body):
+def http_post(url, token, body):
+    """POST body with an Entra bearer token (no API key: the deployment is reached by OIDC only)."""
     req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST")
     req.add_header("Content-Type", "application/json")
-    req.add_header("api-key", key)
+    req.add_header("Authorization", "Bearer " + token)
     with urllib.request.urlopen(req, timeout=600) as r:
         return json.loads(r.read())
 
@@ -414,10 +419,11 @@ def main():
     args = ap.parse_args()
 
     env = {k: os.environ.get(k, "").strip() for k in
-           ("AZURE_OPENAI_ENDPOINT", "AZURE_OPENAI_DEPLOYMENT", "AZURE_OPENAI_API_KEY")}
+           ("AZURE_OPENAI_ENDPOINT", "AZURE_OPENAI_DEPLOYMENT", "AZURE_OPENAI_AD_TOKEN")}
     missing = [k for k, v in env.items() if not v or v.startswith("$(")]
     if missing:
-        print(f"##[error]Missing {', '.join(missing)} in variable group 'ai-native' (see the header of ai-native.yml).")
+        print(f"::error::Missing {', '.join(missing)}: set the repository variables and the Azure login of the "
+              "ai_review job (README.md, 'Azure OpenAI by OIDC').")
         return 1
     api = os.environ.get("AZURE_OPENAI_API", "responses").strip() or "responses"
     if api.startswith("$("):
@@ -429,18 +435,18 @@ def main():
     try:
         show = target_reader(args.target)
     except ReviewError as e:
-        print(f"##[error]{e}")
+        print(f"::error::{e}")
         return 1
     base = f"origin/{args.target}...HEAD"
     diff = git("diff", base)
     changed = [p for p in git("diff", "--name-only", "--diff-filter=d", base).splitlines() if p.strip()]
     previous = None
-    if os.environ.get("SYSTEM_PULLREQUEST_PULLREQUESTID", "").strip():
-        import ado_pr
+    if os.environ.get("PR_NUMBER", "").strip():
+        import gh_pr
 
-        found = previous_review(lambda: ado_pr.call("GET", f"{ado_pr.base()}/threads?{ado_pr.API}").get("value", []))
+        found = previous_review(gh_pr.comments)
         if found:
-            current = os.environ.get("SYSTEM_PULLREQUEST_SOURCECOMMITID", "").strip()
+            current = gh_pr.head_sha()
             previous = (found[0], found[1], changes_since(found[0], current))
             print(f"Second-round review: previous review of {found[0]}, changes up to {current or 'unknown'}")
     instructions, user, omitted, unseen = build_prompt(args.kit, root, pr_body, diff, changed, args.max_chars,
@@ -451,11 +457,11 @@ def main():
 
     url = api_url(env["AZURE_OPENAI_ENDPOINT"], api)
     try:
-        data = call(url, env["AZURE_OPENAI_API_KEY"],
+        data = call(url, env["AZURE_OPENAI_AD_TOKEN"],
                     request_body(api, env["AZURE_OPENAI_DEPLOYMENT"], instructions, user))
         review = parse_response(api, data)
     except ReviewError as e:
-        print(f"##[error]{e}")
+        print(f"::error::{e}")
         return 1
     print(f"Usage: {json.dumps(data.get('usage', {}))}")
     with open(args.out, "w", encoding="utf-8") as f:
