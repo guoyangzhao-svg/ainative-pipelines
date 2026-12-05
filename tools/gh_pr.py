@@ -84,19 +84,30 @@ def head_sha():
     return value if re.fullmatch(r"[0-9a-f]{40}", value) else ""
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Refuse every redirect: a 3xx becomes an HTTPError, so no request leaves api.github.com."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+OPENER = urllib.request.build_opener(NoRedirect)
+
+
 def call(method, path, body=None):
-    """One GitHub REST or GraphQL call; path is relative to api.github.com, so the token goes nowhere else."""
+    """One GitHub REST or GraphQL call; path is relative to api.github.com, so the token goes nowhere else.
+    Redirects are refused, and the token is an unredirected header as well, so a redirect cannot carry it on."""
     if not path.startswith("/"):
         raise ValueError(f"not an API path: {path!r}")
     req = urllib.request.Request(API + path, method=method)
-    req.add_header("Authorization", "Bearer " + os.environ["GH_TOKEN"])
+    req.add_unredirected_header("Authorization", "Bearer " + os.environ["GH_TOKEN"])
     req.add_header("Accept", "application/vnd.github+json")
     req.add_header("X-GitHub-Api-Version", "2022-11-28")
     data = None
     if body is not None:
         data = json.dumps(body).encode()
         req.add_header("Content-Type", "application/json")
-    with urllib.request.urlopen(req, data=data, timeout=30) as r:
+    with OPENER.open(req, data=data, timeout=30) as r:
         raw = r.read()
         return json.loads(raw) if raw else {}
 
@@ -142,15 +153,19 @@ def latest_review(comments):
     return max(reviews, key=lambda c: (c.get("created_at") or "", c.get("id", 0)))["body"]
 
 
-def comments():
-    """Every issue comment on the PR (paged, 100 per page, at most 30 pages)."""
+MAX_PAGES = 100
+
+
+def comments(max_pages=MAX_PAGES):
+    """Every issue comment on the PR, oldest first (100 per page). Raises RuntimeError rather than return part of
+    the history: GitHub lists the newest comments last, so a cut list would hide the newest review."""
     found = []
-    for page in range(1, 31):
+    for page in range(1, max_pages + 1):
         batch = call("GET", f"/repos/{repo()}/issues/{pr_number()}/comments?per_page=100&page={page}")
         found.extend(batch)
         if len(batch) < 100:
-            break
-    return found
+            return found
+    raise RuntimeError(f"the PR has more than {max_pages * 100} comments; not reading a partial history")
 
 
 def _hint(code, permission):

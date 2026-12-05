@@ -178,6 +178,75 @@ def main():
     check("status without permission exits 1 with a hint", code == 1 and "statuses: write" in out, out)
     os.unlink(path)
 
+    # comments() reads the whole history: GitHub lists oldest first, so the newest review is on the last page.
+    def paged(total, newest_at):
+        def fake(method, path, body=None):
+            page = int(path.rsplit("page=", 1)[1])
+            start = (page - 1) * 100
+            batch = []
+            for i in range(start, min(start + 100, total)):
+                text = gh_pr.MARKER + ("\nnewest" if i == newest_at else f"\nold {i}")
+                batch.append({"id": i, "created_at": f"2026-12-01T00:00:{i % 60:02d}Z", "user": BOT, "body": text})
+            return batch
+        return fake
+
+    got = {}
+    code, out = with_call(paged(3150, 3149), lambda: got.update(items=gh_pr.comments()))
+    items = got.get("items", [])
+    check("comments() reads past page 30", len(items) == 3150, len(items))
+    check("the newest review is found beyond page 30",
+          gh_pr.latest_review(sorted(items, key=lambda c: c["id"])[-1:]) == gh_pr.MARKER + "\nnewest")
+    try:
+        with_call(paged(250, 0), lambda: gh_pr.comments(max_pages=2))
+        check("more comments than the page limit raise, not a partial list", False, "no error")
+    except RuntimeError:
+        check("more comments than the page limit raise, not a partial list", True)
+
+    # A redirect never carries the token on (transport level: two local servers).
+    import http.server
+    import threading
+
+    seen = {"a": [], "b": []}
+
+    def server(name, location=None):
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen[name].append(self.headers.get("Authorization"))
+                if location:
+                    self.send_response(302)
+                    self.send_header("Location", location)
+                    self.end_headers()
+                else:
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+
+            def log_message(self, *args):
+                pass
+
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv
+
+    other = server("b")
+    first = server("a", f"http://127.0.0.1:{other.server_port}/steal")
+    saved_api, gh_pr.API = gh_pr.API, f"http://127.0.0.1:{first.server_port}"
+    saved_env = dict(os.environ)
+    os.environ.update(ENV)
+    try:
+        gh_pr.call("GET", "/repos/acme/app")
+        check("a redirect is refused", False, "followed")
+    except urllib.error.HTTPError as e:
+        check("a redirect is refused", e.code == 302, e.code)
+    finally:
+        gh_pr.API = saved_api
+        os.environ.clear()
+        os.environ.update(saved_env)
+        first.shutdown()
+        other.shutdown()
+    check("the first host got the token", seen["a"] == ["Bearer t"], seen)
+    check("the redirect target got no request at all", seen["b"] == [], seen)
+
     # Inputs that would steer the token elsewhere are refused.
     for name, env in [("repository", {**ENV, "GITHUB_REPOSITORY": "acme/app/../../x"}),
                       ("PR number", {**ENV, "PR_NUMBER": "7/../../8"})]:
