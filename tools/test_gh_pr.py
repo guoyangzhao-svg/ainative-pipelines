@@ -186,7 +186,7 @@ def main():
             batch = []
             for i in range(start, min(start + 100, total)):
                 text = gh_pr.MARKER + ("\nnewest" if i == newest_at else f"\nold {i}")
-                batch.append({"id": i, "created_at": f"2026-12-01T00:00:{i % 60:02d}Z", "user": BOT, "body": text})
+                batch.append({"id": i, "created_at": f"2026-12-01T{i // 3600:02d}:{i // 60 % 60:02d}:{i % 60:02d}Z", "user": BOT, "body": text})
             return batch
         return fake
 
@@ -195,7 +195,7 @@ def main():
     items = got.get("items", [])
     check("comments() reads past page 30", len(items) == 3150, len(items))
     check("the newest review is found beyond page 30",
-          gh_pr.latest_review(sorted(items, key=lambda c: c["id"])[-1:]) == gh_pr.MARKER + "\nnewest")
+          gh_pr.latest_review(items) == gh_pr.MARKER + "\nnewest")
     try:
         with_call(paged(250, 0), lambda: gh_pr.comments(max_pages=2))
         check("more comments than the page limit raise, not a partial list", False, "no error")
