@@ -1,0 +1,26 @@
+# This repo's own checks: the tools' self-tests and the workflow checks (tools/test_workflows.py).
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  self-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: '3.12'
+      - name: Tool self-tests
+        run: |
+          set -euo pipefail
+          python -m pip install pyyaml==6.0.3
+          for t in tools/test_*.py; do echo "== $t"; python "$t"; done

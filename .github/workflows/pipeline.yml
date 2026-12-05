@@ -1,0 +1,335 @@
+# Shared AI-native PR validation for GitHub (protected). Product repos call it from a thin caller workflow
+# (.github/workflows/ai-native.yml, written by the AINativeKit init):
+#
+#   on:
+#     pull_request:
+#       branches: [AINative_Develop, main]
+#       types: [opened, synchronize, reopened, ready_for_review, edited]
+#   permissions: { contents: read, pull-requests: write, issues: read, statuses: write, id-token: write }
+#   jobs:
+#     ai-native:
+#       uses: <org>/ainative-pipelines/.github/workflows/pipeline.yml@main
+#       with: { stacks: '["python"]', coverageMin: 80 }
+#
+# On a GitHub Enterprise org, an org ruleset that requires this workflow replaces the caller (README.md).
+#
+# Credential boundary (design 12.1):
+# - setup, spec_gate, checks, python and typescript run with contents: read (spec_gate also reads the PR and its
+#   issues). Their PR checkout has no stored token, and they get no secret and no Azure token.
+# - setup reads its own OIDC token only to learn this workflow's repository and commit (job_workflow_ref,
+#   job_workflow_sha). Every job then runs the tools of exactly that commit: a caller cannot point them elsewhere.
+#   setup checks out no PR code.
+# - ai_review is the only job that logs in to Azure (OIDC, no stored key). The Entra federated credential matches
+#   job_workflow_ref of this file at its protected ref, so a job a PR adds to its caller gets a token Azure rejects.
+#   It checks the PR out as data and runs only ainative-pipelines tools.
+#
+# Repository or org variables (not secrets): AINATIVE_AZURE_CLIENT_ID, AINATIVE_AZURE_TENANT_ID,
+# AINATIVE_OPENAI_ENDPOINT, AINATIVE_OPENAI_DEPLOYMENT, optional AINATIVE_OPENAI_API = responses (default) | chat.
+
+name: ai-native
+
+on:
+  workflow_call:
+    inputs:
+      # JSON list of stacks the product repo builds; each has a job below. Supported: python, typescript.
+      stacks:
+        type: string
+        default: '["python"]'
+      # Folder (inside the product repo) the stack commands run in; '.' = repo root.
+      workingDirectory:
+        type: string
+        default: '.'
+      # JSON object of per-stack overrides keyed by stack: workingDirectory, coverageMin, and the stack's version
+      # key (python: pythonVersion, default 3.12; typescript: nodeVersion, default 22.x).
+      stackParameters:
+        type: string
+        default: '{}'
+      # Line coverage floor (percent) enforced by tools/coverage_gate.py; 0 disables.
+      coverageMin:
+        type: number
+        default: 80
+      # Input cap of the AI review in characters (about 4 per token).
+      aiReviewMaxChars:
+        type: number
+        default: 400000
+      # Branch flow of a release: a PR from integrationBranch into releaseBranch passes the spec gate.
+      integrationBranch:
+        type: string
+        default: AINative_Develop
+      releaseBranch:
+        type: string
+        default: main
+
+permissions: {}
+
+jobs:
+  setup:
+    name: setup
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      kit_repository: ${{ steps.self.outputs.repository }}
+      kit_sha: ${{ steps.self.outputs.sha }}
+      run_python: ${{ steps.inputs.outputs.run_python }}
+      run_typescript: ${{ steps.inputs.outputs.run_typescript }}
+      python_working_directory: ${{ steps.inputs.outputs.python_working_directory }}
+      python_coverage_min: ${{ steps.inputs.outputs.python_coverage_min }}
+      python_version: ${{ steps.inputs.outputs.python_version }}
+      typescript_working_directory: ${{ steps.inputs.outputs.typescript_working_directory }}
+      typescript_coverage_min: ${{ steps.inputs.outputs.typescript_coverage_min }}
+      node_version: ${{ steps.inputs.outputs.node_version }}
+    steps:
+      - name: Find this workflow's repository and commit (OIDC claims)
+        id: self
+        run: |
+          set -euo pipefail
+          TOKEN=$(curl -sSf -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=ainative-pipelines" | python3 -c 'import json,sys; print(json.load(sys.stdin)["value"])')
+          python3 - "$TOKEN" >> "$GITHUB_OUTPUT" <<'PY'
+          import base64, json, re, sys
+          payload = sys.argv[1].split(".")[1]
+          claims = json.loads(base64.urlsafe_b64decode(payload + "=" * (-len(payload) % 4)))
+          ref, sha = claims.get("job_workflow_ref", ""), claims.get("job_workflow_sha", "")
+          m = re.fullmatch(r"([\w.-]+/[\w.-]+)/\.github/workflows/pipeline\.yml@\S+", ref)
+          if not m or not re.fullmatch(r"[0-9a-f]{40}", sha):
+              sys.exit(f"::error::unexpected job_workflow_ref {ref!r} or job_workflow_sha {sha!r}")
+          print(f"repository={m.group(1)}")
+          print(f"sha={sha}")
+          PY
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: ${{ steps.self.outputs.repository }}
+          ref: ${{ steps.self.outputs.sha }}
+          path: kit
+          persist-credentials: false
+      - name: Check the inputs and resolve stack settings
+        id: inputs
+        run: python3 kit/tools/stack_settings.py
+        env:
+          STACKS: ${{ inputs.stacks }}
+          STACK_PARAMETERS: ${{ inputs.stackParameters }}
+          WORKING_DIRECTORY: ${{ inputs.workingDirectory }}
+          COVERAGE_MIN: ${{ inputs.coverageMin }}
+
+  spec_gate:
+    name: spec_gate
+    needs: setup
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+      issues: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          path: app
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: ${{ needs.setup.outputs.kit_repository }}
+          ref: ${{ needs.setup.outputs.kit_sha }}
+          path: kit
+          persist-credentials: false
+      - name: Check gates (kit scripts)
+        working-directory: app
+        run: |
+          set -euo pipefail
+          KIT="$GITHUB_WORKSPACE/kit/tools"
+          python3 "$KIT/gh_pr.py" description > "$RUNNER_TEMP/pr_body.md"
+          python3 "$KIT/gh_pr.py" workitems > "$RUNNER_TEMP/work_items.txt"
+          git diff --name-only "origin/$SYSTEM_PULLREQUEST_TARGETBRANCH...HEAD" > "$RUNNER_TEMP/changed.txt"
+          python3 "$KIT/check_spec_gate.py" "$RUNNER_TEMP/pr_body.md" "$RUNNER_TEMP/changed.txt" "$RUNNER_TEMP/work_items.txt"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          SYSTEM_PULLREQUEST_SOURCEBRANCH: ${{ github.head_ref }}
+          SYSTEM_PULLREQUEST_TARGETBRANCH: ${{ github.base_ref }}
+          SPEC_GATE_RELEASE_FLOW: ${{ inputs.integrationBranch }}:${{ inputs.releaseBranch }}
+
+  checks:
+    name: checks
+    needs: setup
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          path: app
+          fetch-depth: 0
+          persist-credentials: false
+      # Secret scan of the PR's commits (gitleaks, MIT). Pin the version; bump deliberately.
+      - name: Secret scan (gitleaks)
+        working-directory: app
+        run: |
+          set -euo pipefail
+          RANGE="HEAD"
+          if [ -n "${BASE_REF:-}" ]; then RANGE="origin/${BASE_REF}..HEAD^2"; fi
+          GL=8.30.1
+          curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${GL}/gitleaks_${GL}_linux_x64.tar.gz" \
+            | tar -xz -C "$RUNNER_TEMP" gitleaks
+          "$RUNNER_TEMP/gitleaks" git --no-banner --redact --log-opts="$RANGE" .
+        env:
+          BASE_REF: ${{ github.base_ref }}
+      # Repos that carry the kit's local tools run their self-tests; PR code with no secret, like the stack jobs.
+      - name: Local kit tool self-tests
+        working-directory: app
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          tests=(tools/test_*.py)
+          if [ ${#tests[@]} -eq 0 ]; then echo "No local kit tools in this repo."; exit 0; fi
+          for t in "${tests[@]}"; do echo "== $t"; python3 "$t"; done
+
+  python:
+    name: python
+    needs: setup
+    if: needs.setup.outputs.run_python == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: app/${{ needs.setup.outputs.python_working_directory }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          path: app
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: ${{ needs.setup.outputs.kit_repository }}
+          ref: ${{ needs.setup.outputs.kit_sha }}
+          path: kit
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
+        with:
+          python-version: ${{ needs.setup.outputs.python_version }}
+      # Same commands as AINativePipelines stacks/python.yml; the product repo's preset documents them.
+      - name: python - lint, test, coverage
+        run: |
+          set -euo pipefail
+          python -m pip install -e ".[dev]"
+          python -m ruff check . && python -m ruff format --check .
+          python -m pytest --cov --cov-report=xml
+          python3 "$GITHUB_WORKSPACE/kit/tools/coverage_gate.py" --min "$COVERAGE_MIN" coverage.xml
+        env:
+          COVERAGE_MIN: ${{ needs.setup.outputs.python_coverage_min }}
+
+  typescript:
+    name: typescript
+    needs: setup
+    if: needs.setup.outputs.run_typescript == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    defaults:
+      run:
+        working-directory: app/${{ needs.setup.outputs.typescript_working_directory }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          path: app
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: ${{ needs.setup.outputs.kit_repository }}
+          ref: ${{ needs.setup.outputs.kit_sha }}
+          path: kit
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: ${{ needs.setup.outputs.node_version }}
+      # Same commands as AINativePipelines stacks/typescript.yml; npm test must write coverage/lcov.info.
+      - name: typescript - build, lint, type check, test
+        run: |
+          set -euo pipefail
+          if [ -f pnpm-lock.yaml ]; then corepack enable; PM=pnpm; pnpm install --frozen-lockfile
+          elif [ -f yarn.lock ]; then corepack enable; PM=yarn; yarn install --immutable
+          else PM=npm; npm ci; fi
+          $PM run build --if-present
+          if grep -q '"lint"' package.json; then $PM run lint; fi
+          if [ -f tsconfig.json ]; then npx tsc --noEmit; fi
+          $PM test
+          python3 "$GITHUB_WORKSPACE/kit/tools/coverage_gate.py" --min "$COVERAGE_MIN" coverage/lcov.info
+        env:
+          COVERAGE_MIN: ${{ needs.setup.outputs.typescript_coverage_min }}
+
+  ai_review:
+    name: ai_review
+    needs: setup
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # The only job that can get an Azure token; it runs no PR code (the checkout is data for the review).
+    permissions:
+      contents: read
+      id-token: write
+      pull-requests: write
+      statuses: write
+    steps:
+      - name: Check the Azure OpenAI settings
+        run: |
+          set -euo pipefail
+          missing=()
+          for name in AINATIVE_AZURE_CLIENT_ID AINATIVE_AZURE_TENANT_ID AINATIVE_OPENAI_ENDPOINT AINATIVE_OPENAI_DEPLOYMENT; do
+            if [ -z "${!name:-}" ]; then missing+=("$name"); fi
+          done
+          if [ ${#missing[@]} -gt 0 ]; then
+            echo "::error::Missing repository or org variables: ${missing[*]}. See ainative-pipelines README.md, 'Azure OpenAI by OIDC'."
+            exit 1
+          fi
+        env:
+          AINATIVE_AZURE_CLIENT_ID: ${{ vars.AINATIVE_AZURE_CLIENT_ID }}
+          AINATIVE_AZURE_TENANT_ID: ${{ vars.AINATIVE_AZURE_TENANT_ID }}
+          AINATIVE_OPENAI_ENDPOINT: ${{ vars.AINATIVE_OPENAI_ENDPOINT }}
+          AINATIVE_OPENAI_DEPLOYMENT: ${{ vars.AINATIVE_OPENAI_DEPLOYMENT }}
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          path: app
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: ${{ needs.setup.outputs.kit_repository }}
+          ref: ${{ needs.setup.outputs.kit_sha }}
+          path: kit
+          persist-credentials: false
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AINATIVE_AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AINATIVE_AZURE_TENANT_ID }}
+          allow-no-subscriptions: true
+      - name: Review PR and post one comment and the ai-native/ai-review status (kit scripts)
+        working-directory: app
+        run: |
+          set -euo pipefail
+          KIT="$GITHUB_WORKSPACE/kit"
+          REVIEW="$RUNNER_TEMP/ai-review.md"
+          AZURE_OPENAI_AD_TOKEN=$(az account get-access-token --resource https://cognitiveservices.azure.com \
+            --query accessToken -o tsv)
+          echo "::add-mask::$AZURE_OPENAI_AD_TOKEN"
+          export AZURE_OPENAI_AD_TOKEN
+          python3 "$KIT/tools/gh_pr.py" description > "$RUNNER_TEMP/pr_body.md"
+          python3 "$KIT/tools/ai_review.py" --kit "$KIT" --target "$TARGET_BRANCH" \
+            --pr-body "$RUNNER_TEMP/pr_body.md" --out "$REVIEW" --max-chars "$MAX_CHARS"
+          echo "----- AI review -----"; cat "$REVIEW"; echo "---------------------"
+          python3 "$KIT/tools/gh_pr.py" comment "$REVIEW"
+          # Advisory, as on Azure DevOps: the commit status ai-native/ai-review is failure on a blocker; a ruleset
+          # that requires it makes it a gate. Only a review with no verdict line fails this job.
+          python3 "$KIT/tools/gh_pr.py" status "$REVIEW"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          TARGET_BRANCH: ${{ github.base_ref }}
+          MAX_CHARS: ${{ inputs.aiReviewMaxChars }}
+          AZURE_OPENAI_ENDPOINT: ${{ vars.AINATIVE_OPENAI_ENDPOINT }}
+          AZURE_OPENAI_DEPLOYMENT: ${{ vars.AINATIVE_OPENAI_DEPLOYMENT }}
+          AZURE_OPENAI_API: ${{ vars.AINATIVE_OPENAI_API }}
