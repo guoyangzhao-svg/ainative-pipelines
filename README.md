@@ -23,6 +23,11 @@ ruleset requires (`<caller job> / <job>`, for example `ai-native / spec_gate`):
 Only python and typescript have stack jobs (A1). A caller that lists another stack fails in `setup` with a message.
 To add a stack, add a job modelled on the Azure DevOps template and a key in `tools/stack_settings.py`.
 
+`tools/gh_pr_metrics.py` runs on a developer's machine, not in the workflow: `/retro` uses it to append PR quality
+rows to the product repo's `docs/metrics.md`. It has the same columns as the Azure DevOps `pr_metrics.py`, reads
+the AI review with `gh_pr.py`'s parser, and sends the developer's token (`GH_TOKEN` or `gh auth token`) only to
+api.github.com.
+
 ## Security model
 
 - **Every tool runs from this repo, at the exact commit of the workflow.** `setup` takes `job_workflow_ref` and
