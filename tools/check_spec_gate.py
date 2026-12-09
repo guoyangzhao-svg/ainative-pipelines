@@ -65,7 +65,12 @@ def front_matter(path):
 def release_pr():
     """"<source> -> <target>" when this PR merges the integration branch into the release branch named by
     SPEC_GATE_RELEASE_FLOW ("<integration>:<release>"), else None. The branches come from the build's
-    System.PullRequest variables; a PR from any other branch, or the other way round, is gated as usual."""
+    System.PullRequest variables; a PR from any other branch, or the other way round, is gated as usual.
+    A source branch is only a name: a fork can have a branch named like the integration branch. So the PR must
+    also come from this repo, which the pipeline states as SPEC_GATE_FROM_FORK="false" (any other value, or
+    none, is gated)."""
+    if os.environ.get("SPEC_GATE_FROM_FORK", "").strip().lower() != "false":
+        return None
     integration, _, release = os.environ.get("SPEC_GATE_RELEASE_FLOW", "").strip().partition(":")
     source = os.environ.get("SYSTEM_PULLREQUEST_SOURCEBRANCH", "").strip().removeprefix("refs/heads/")
     target = os.environ.get("SYSTEM_PULLREQUEST_TARGETBRANCH", "").strip().removeprefix("refs/heads/")

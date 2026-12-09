@@ -120,7 +120,18 @@ def fit_diff(diff, room, first=""):
 
 
 def read(root, rel):
-    with open(os.path.join(root, rel), encoding="utf-8") as f:
+    """Text of ``rel`` under ``root``. A link, or a path that resolves outside ``root`` (a linked folder), raises
+    OSError: a PR could link a changed file to /proc/self/environ and send the job's token request values to the
+    model. Same guard as AINativePipelines' tools/ai_review.py."""
+    path = os.path.join(root, rel)
+    base = os.path.realpath(root)
+    try:
+        inside = os.path.commonpath([os.path.realpath(path), base]) == base
+    except ValueError:  # another drive
+        inside = False
+    if os.path.islink(path) or not inside:
+        raise OSError(f"{rel}: a link or outside the checkout; not read")
+    with open(path, encoding="utf-8") as f:
         return f.read()
 
 
