@@ -105,8 +105,17 @@ def main():
                            for r in kit_refs), kit_refs)
     inputs = wf["on"]["workflow_call"]["inputs"]
     check("pipeline.yml declares the caller inputs", sorted(inputs) == sorted([
-        "stacks", "workingDirectory", "stackParameters", "coverageMin", "aiReviewMaxChars", "integrationBranch",
-        "releaseBranch"]), sorted(inputs))
+        "stacks", "workingDirectory", "stackParameters", "coverageMin", "aiReviewMaxChars"]), sorted(inputs))
+    # A PR can edit its caller, so the release flow is never an input: spec_gate takes it from the target
+    # branch's .github/ainative-branches.txt (branch_flow.py), and nowhere else.
+    text = open(os.path.join(WORKFLOWS, "pipeline.yml"), encoding="utf-8").read()
+    flow_lines = [line.strip() for line in text.splitlines()
+                  if "SPEC_GATE_RELEASE_FLOW" in line and not line.strip().startswith("#")]
+    computed = [line.strip() for line in text.splitlines() if line.strip().startswith("FLOW=")]
+    check("spec_gate takes the release flow from the target branch's branch file",
+          flow_lines == ['export SPEC_GATE_RELEASE_FLOW="$FLOW"']
+          and computed == ['FLOW="$(python3 "$KIT/branch_flow.py" "$SYSTEM_PULLREQUEST_TARGETBRANCH")"'],
+          (flow_lines, computed))
 
     for f in failures:
         print(f)

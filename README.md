@@ -15,7 +15,7 @@ ruleset requires (`<caller job> / <job>`, for example `ai-native / spec_gate`):
 | Job | Does | Permissions |
 |---|---|---|
 | `setup` | Reads this workflow's repository and commit from its own OIDC token, then checks the inputs (`tools/stack_settings.py`). | `contents: read`, `id-token: write` (audience `ainative-pipelines`, which Azure does not accept) |
-| `spec_gate` | `check_spec_gate.py`: approved spec and design, PASS verification, the spec's `work_item` among the PR's linked issues (`gh_pr.py workitems`). | `contents: read`, `pull-requests: read`, `issues: read` |
+| `spec_gate` | `check_spec_gate.py`: approved spec and design, PASS verification, the spec's `work_item` among the PR's linked issues (`gh_pr.py workitems`). A release PR (integration into release branch) passes; the pair comes from `.github/ainative-branches.txt` on the PR's target branch (`branch_flow.py`), default `AINative_Develop:main`. | `contents: read`, `pull-requests: read`, `issues: read` |
 | `checks` | gitleaks on the PR's commits; the repo's own `tools/test_*.py` if it has any. | `contents: read` |
 | `python`, `typescript` | The stack commands of `AINativePipelines/stacks/<stack>.yml` and `coverage_gate.py`. Run only when `stacks` lists them. | `contents: read` |
 | `ai_review` | `ai_review.py` with Azure OpenAI, then one PR comment and the commit status `ai-native/ai-review` (`gh_pr.py`). | `contents: read`, `id-token: write`, `pull-requests: write`, `statuses: write` |
@@ -37,6 +37,10 @@ api.github.com.
   their checkouts keep no token (`persist-credentials: false`). `spec_gate` and `ai_review` treat the PR checkout
   as data and run only `kit/tools/`. PR-controlled values (branch names, PR number) reach scripts only as
   environment variables, never as `${{ }}` inside a script.
+- **The release flow is not an input.** A PR can edit its caller, so it could name its own branch the
+  integration branch and pass the spec gate as a release. `spec_gate` reads the flow from
+  `.github/ainative-branches.txt` on the PR's target branch, which the PR cannot change before it merges;
+  `CODEOWNERS` gives the file to the kit owners.
 - **No stored key (A5).** `ai_review` logs in by OIDC. The Entra credential trusts only `job_workflow_ref` of
   this file at its protected ref, so a job that a PR adds to its caller workflow gets a token Azure rejects. With
   no credential set up, `ai_review` fails and names this section; there is no secret fallback.
@@ -81,7 +85,9 @@ api.github.com.
 ## Keeping it in step with AINativePipelines
 
 `tools/ac_trace.py`, `check_spec_gate.py`, `coverage_gate.py`, `ai-review-prompt.md` and `review/` are copies of
-AINativePipelines (seeded from `1a7df81`). `ai_review.py` differs only in its authentication (an Entra token) and
+AINativePipelines (seeded from `1a7df81`; `check_spec_gate.py` and `test_spec_gate.py` re-synced from `e448a8d`).
+`branch_flow.py` and `test_branch_flow.py` match its copies except for the file they read
+(`.github/ainative-branches.txt`). `ai_review.py` differs only in its authentication (an Entra token) and
 where it reads the previous review (`gh_pr.py`). A fix lands in AINativePipelines first, then here; AINativeKit
 pins the copies it vendors by hash (`tests/pinned_scripts.json`).
 

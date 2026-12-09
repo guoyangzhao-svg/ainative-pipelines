@@ -4,7 +4,9 @@ verification, or declare itself a bugfix/chore. An approved spec or design names
 approved_on (YYYY-MM-DD). If the spec names a `work_item`, that work item must be linked to the PR. Every
 AC-n in the spec must be named by one of the feature's own tests (any language, ac_trace.py).
 A release PR (the integration branch into the release branch, as SPEC_GATE_RELEASE_FLOW="<integration>:<release>"
-names them) passes: it carries only changes that passed this gate in their own PRs.
+names them; pipeline.yml sets it from the target branch's .azuredevops/ainative-branches.txt with branch_flow.py,
+default AINative_Develop:main, never from the PR's wrapper) passes: it carries only changes
+that passed this gate in their own PRs.
 Usage: check_spec_gate.py <pr-body-file> <changed-files-file> [<linked-work-items-file>]"""
 
 import datetime
@@ -73,6 +75,12 @@ def release_pr():
 
 
 def main():
+    if any(arg in ("-h", "--help") for arg in sys.argv[1:]):
+        print(__doc__)
+        return 0
+    if not 3 <= len(sys.argv) <= 4:
+        print(__doc__.strip().splitlines()[-1], file=sys.stderr)
+        return 2
     body = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="ignore")
     changed = [l.strip() for l in pathlib.Path(sys.argv[2]).read_text().splitlines() if l.strip()]
     code = [f for f in changed if not NON_CODE.match(f)]
