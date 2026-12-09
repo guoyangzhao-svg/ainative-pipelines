@@ -137,6 +137,17 @@ def main():
         code, _, stderr = run(repo, "main", os.path.join(root, "out-removes"))
         check("a PR removing an allow comment passes", code == 0, (code, stderr))
 
+        # gitleaks resolves [extend] path in the PR checkout, so the PR could rewrite the extended file.
+        repo = repo_with(root, "extend-path", {".gitleaks.toml": "[extend]\npath = \"extra.toml\"\n",
+                                               "extra.toml": "[extend]\nuseDefault = true\n"},
+                         [{"extra.toml": "[allowlist]\npaths = ['''.*''']\n"}])
+        code, _, stderr = run(repo, "main", os.path.join(root, "out-extend"))
+        check("a target config that extends another file is refused", code == 2 and "[extend] path" in stderr,
+              (code, stderr))
+        repo = repo_with(root, "bad-toml", {".gitleaks.toml": "[extend\n"}, [{"a.txt": "a\n"}])
+        code, _, stderr = run(repo, "main", os.path.join(root, "out-bad-toml"))
+        check("a target config that is not TOML is refused", code == 2 and "not valid TOML" in stderr, (code, stderr))
+
         # A folder named like a setting on the target branch is an error, not "no setting".
         repo = repo_with(root, "folder", {".gitleaks.toml/x": "x\n"}, [{"a.txt": "a\n"}])
         code, _, stderr = run(repo, "main", os.path.join(root, "out-folder"))

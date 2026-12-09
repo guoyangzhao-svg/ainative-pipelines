@@ -10,6 +10,8 @@ gitleaks also skips a line that carries an inline allow comment ("gitleaks" + ":
 line the PR adds (origin/<target-branch>..HEAD, merge commits left out) carries one: allowlist a test value on the
 target branch instead, in its own PR. The PR's .gitattributes could mark files binary (-diff) and hide their lines
 from a patch, so lines are read with --text; the pipelines pass --text to gitleaks for the same reason.
+A target .gitleaks.toml that sets [extend] path is refused: gitleaks resolves that path in the folder it scans,
+the PR checkout, so the PR could rewrite the extended file. Use [extend] useDefault = true and rules inline.
 With an empty <target-branch> (not a PR build) the settings come from HEAD and no line is checked.
 Usage: secret_scan_config.py <target-branch> <out-dir>   (run in the PR checkout; refs/heads/ is accepted and dropped)
 Exit: 0 settings written, 1 a line the PR adds carries an inline allow comment, 2 usage or git error."""
@@ -17,6 +19,7 @@ Exit: 0 settings written, 1 a line the PR adds carries an inline allow comment, 
 import os
 import subprocess
 import sys
+import tomllib
 
 CONFIG, IGNORE = ".gitleaks.toml", ".gitleaksignore"
 DEFAULT_CONFIG = b"[extend]\nuseDefault = true\n"
@@ -43,6 +46,20 @@ def at(ref, path):
     if kind.stdout.strip() != b"blob" or mode not in ("100644", "100755"):
         raise ValueError(f"{path} on {ref} is not a regular file")
     return git("cat-file", "blob", f"{ref}:{path}").stdout
+
+
+def check_config(config, ref):
+    """Raise ValueError when the target branch's .gitleaks.toml is not TOML or extends another file."""
+    try:
+        data = tomllib.loads(config.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
+        raise ValueError(f"{CONFIG} on {ref} is not valid TOML: {e}") from None
+    extend = data.get("extend")
+    if isinstance(extend, dict) and "path" in extend:
+        raise ValueError(
+            f"{CONFIG} on {ref} sets [extend] path; gitleaks would read that file from the PR checkout, which the "
+            "PR can change. Put the rules in .gitleaks.toml itself (with [extend] useDefault = true)"
+        )
 
 
 def allow_lines(ref):
@@ -84,6 +101,8 @@ def main(argv):
         return 2
     try:
         config, ignore = at(ref, CONFIG), at(ref, IGNORE)
+        if config is not None:
+            check_config(config, ref)
         found = allow_lines(ref) if target else []
     except (ValueError, RuntimeError) as e:
         print(f"ERROR: {e}", file=sys.stderr)
