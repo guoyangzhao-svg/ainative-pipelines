@@ -66,6 +66,9 @@ def run_verdict(text):
 def with_call(fake, fn, *args, env=None):
     """Run fn(*args) with gh_pr.call replaced and the given env; return (exit code, captured stdout)."""
     saved_env = dict(os.environ)
+    # A GitHub Actions runner sets these itself; a test sets them only when it wants the status linked to a run.
+    for name in ("GITHUB_SERVER_URL", "GITHUB_RUN_ID"):
+        os.environ.pop(name, None)
     os.environ.update(ENV if env is None else env)
     saved, gh_pr.call = gh_pr.call, fake
     out = io.StringIO()

@@ -73,6 +73,16 @@ def main():
         failures += not ok
         print(f"[{'PASS' if ok else 'FAIL'}] {name:<28} exit={code} {'' if ok else out}")
         cases.append(name)
+    # --help prints the usage instead of reading "--help" as the PR body file; wrong arguments say how to call it.
+    for name, args, want_code in [("--help prints the usage", ["--help"], 0),
+                                  ("no arguments: usage", [], 2),
+                                  ("one argument: usage", ["pr.md"], 2)]:
+        p = subprocess.run([sys.executable, GATE, *args], capture_output=True, text=True)
+        out = p.stdout if want_code == 0 else p.stderr
+        ok = p.returncode == want_code and "Usage: check_spec_gate.py" in out and "Traceback" not in p.stderr
+        failures += not ok
+        print(f"[{'PASS' if ok else 'FAIL'}] {name:<28} exit={p.returncode} {'' if ok else p.stderr}")
+        cases.append(name)
     for wid in ("7", "42", "1234"):  # spec folders are named by work item id, of any length
         with tempfile.TemporaryDirectory() as root:
             write(root, f"specs/{wid}-x/spec.md", APPROVED + "- **AC-1** — a\n")
@@ -177,6 +187,26 @@ def main():
         failures += not ok
         print(f"[{'PASS' if ok else 'FAIL'}] {name:<28} exit={code} {'' if ok else out}")
         cases.append(name)
+    # The release pair never comes from the wrapper: the wrapper is read from the PR's own branch, so a wrapper
+    # parameter would let a PR from feat/x into main name feat/x the integration branch and skip the gate. The
+    # protected template takes it from the TARGET branch's branch file (branch_flow.py), and nowhere else.
+    # Product repos run byte-for-byte copies of this test with no kit template beside them: the check runs only where
+    # the kit's pipeline.yml (the one with the spec_gate job) is.
+    name = "release pair from target"
+    path = os.path.join(os.path.dirname(GATE), "..", "pipeline.yml")
+    template = open(path, encoding="utf-8").read() if os.path.isfile(path) else ""
+    if "- job: spec_gate" in template:
+        flow_lines = [line.strip() for line in template.splitlines() if "SPEC_GATE_RELEASE_FLOW" in line
+                      and not line.strip().startswith("#")]
+        computed = [line.strip() for line in template.splitlines() if line.strip().startswith("FLOW=")]
+        ok = (flow_lines == ['export SPEC_GATE_RELEASE_FLOW="$FLOW"']
+              and computed == ['FLOW="$(python3 "$KIT/branch_flow.py" "$(System.PullRequest.TargetBranchName)")"']
+              and "name: integrationBranch" not in template and "name: releaseBranch" not in template)
+        failures += not ok
+        print(f"[{'PASS' if ok else 'FAIL'}] {name:<28} {'' if ok else flow_lines}")
+        cases.append(name)
+    else:
+        print(f"[SKIP] {name:<28} (no kit pipeline.yml here)")
     total = len(cases) + 1
     print(f"\n{total - failures}/{total} spec gate checks passed")
     return 1 if failures else 0

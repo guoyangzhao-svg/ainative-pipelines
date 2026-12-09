@@ -52,13 +52,9 @@ on:
       aiReviewMaxChars:
         type: number
         default: 400000
-      # Branch flow of a release: a PR from integrationBranch into releaseBranch passes the spec gate.
-      integrationBranch:
-        type: string
-        default: AINative_Develop
-      releaseBranch:
-        type: string
-        default: main
+      # The release flow (a PR from the integration branch into the release branch passes the spec gate) is not
+      # an input: a PR can edit its caller. spec_gate reads it from .github/ainative-branches.txt on the PR's
+      # target branch (tools/branch_flow.py), default AINative_Develop:main.
 
 permissions: {}
 
@@ -142,6 +138,8 @@ jobs:
           python3 "$KIT/gh_pr.py" description > "$RUNNER_TEMP/pr_body.md"
           python3 "$KIT/gh_pr.py" workitems > "$RUNNER_TEMP/work_items.txt"
           git diff --name-only "origin/$SYSTEM_PULLREQUEST_TARGETBRANCH...HEAD" > "$RUNNER_TEMP/changed.txt"
+          FLOW="$(python3 "$KIT/branch_flow.py" "$SYSTEM_PULLREQUEST_TARGETBRANCH")"
+          export SPEC_GATE_RELEASE_FLOW="$FLOW"
           python3 "$KIT/check_spec_gate.py" "$RUNNER_TEMP/pr_body.md" "$RUNNER_TEMP/changed.txt" "$RUNNER_TEMP/work_items.txt"
         env:
           GH_TOKEN: ${{ github.token }}
@@ -149,7 +147,6 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           SYSTEM_PULLREQUEST_SOURCEBRANCH: ${{ github.head_ref }}
           SYSTEM_PULLREQUEST_TARGETBRANCH: ${{ github.base_ref }}
-          SPEC_GATE_RELEASE_FLOW: ${{ inputs.integrationBranch }}:${{ inputs.releaseBranch }}
 
   checks:
     name: checks
