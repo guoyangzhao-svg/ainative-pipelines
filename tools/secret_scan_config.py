@@ -48,15 +48,25 @@ def at(ref, path):
     return git("cat-file", "blob", f"{ref}:{path}").stdout
 
 
+def key_paths(table, prefix=()):
+    """Every key path in a parsed TOML table as viper sees it: lower case, and a quoted key holding a dot
+    ("extend.path") split into its parts, as a table or a dotted key would be."""
+    for key, value in table.items():
+        path = prefix + tuple(part.lower() for part in key.split("."))
+        yield path
+        if isinstance(value, dict):
+            yield from key_paths(value, path)
+
+
 def check_config(config, ref):
     """Raise ValueError when the target branch's .gitleaks.toml is not TOML or extends another file."""
     try:
         data = tomllib.loads(config.decode("utf-8"))
     except (UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
         raise ValueError(f"{CONFIG} on {ref} is not valid TOML: {e}") from None
-    # gitleaks reads its config with viper, which ignores the case of keys: [Extend] Path counts too.
-    extends = [v for k, v in data.items() if k.lower() == "extend" and isinstance(v, dict)]
-    if any(key.lower() == "path" for extend in extends for key in extend):
+    # gitleaks reads its config with viper, which ignores the case of keys and splits them at dots: [Extend] Path
+    # and a top-level "extend.path" count too.
+    if any(path[:2] == ("extend", "path") for path in key_paths(data)):
         raise ValueError(
             f"{CONFIG} on {ref} sets [extend] path; gitleaks would read that file from the PR checkout, which the "
             "PR can change. Put the rules in .gitleaks.toml itself (with [extend] useDefault = true)"

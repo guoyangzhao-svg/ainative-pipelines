@@ -149,6 +149,18 @@ def main():
         code, _, stderr = run(repo, "main", os.path.join(root, "out-extend-case"))
         check("[Extend] Path in other letter case is refused too (gitleaks ignores key case)",
               code == 2 and "[extend] path" in stderr, (code, stderr))
+        for name, text in (("quoted", '"extend.path" = "extra.toml"\n'),
+                           ("quoted-case", '"Extend.Path" = "extra.toml"\n'),
+                           ("dotted", 'extend.path = "extra.toml"\n'),
+                           ("inline", 'extend = { path = "extra.toml" }\n')):
+            repo = repo_with(root, f"extend-{name}", {".gitleaks.toml": text}, [{"a.txt": "a\n"}])
+            code, _, stderr = run(repo, "main", os.path.join(root, f"out-extend-{name}"))
+            check(f"extend path written as a {name} key is refused", code == 2 and "[extend] path" in stderr,
+                  (code, stderr))
+        repo = repo_with(root, "extend-default", {".gitleaks.toml": "[Extend]\nuseDefault = true\n"},
+                         [{"a.txt": "a\n"}])
+        code, _, stderr = run(repo, "main", os.path.join(root, "out-extend-default"))
+        check("[extend] useDefault alone is accepted", code == 0, (code, stderr))
         repo = repo_with(root, "bad-toml", {".gitleaks.toml": "[extend\n"}, [{"a.txt": "a\n"}])
         code, _, stderr = run(repo, "main", os.path.join(root, "out-bad-toml"))
         check("a target config that is not TOML is refused", code == 2 and "not valid TOML" in stderr, (code, stderr))
