@@ -53,7 +53,10 @@ api.github.com.
 
 ## Setting it up (org admin, Azure subscription owner, security)
 
-1. **Create the repo** `<org>/ainative-pipelines` from this folder.
+1. **Create the repo** `<org>/ainative-pipelines` and copy the contents of this folder (AINativePipelines'
+   `github/`) to its root. Product repos call it as `<org>/ainative-pipelines`; with another name, pass
+   `--pipelines-repo <owner>/<name>` to `ainative.py init`. Update it the same way: copy the folder again
+   and merge the change by PR.
    - Protect `main`: PRs only, with code-owner review.
    - Visibility: **public**, so that every job's `actions/checkout` of `kit/` works with the caller's
      `GITHUB_TOKEN`. That token cannot read another private repo. The repo holds no secret; its safety rests on
@@ -84,10 +87,12 @@ api.github.com.
 
 ## Keeping it in step with AINativePipelines
 
-`tools/ac_trace.py`, `check_spec_gate.py`, `coverage_gate.py`, `ai-review-prompt.md` and `review/` are copies of
-AINativePipelines (seeded from `1a7df81`; `check_spec_gate.py` and `test_spec_gate.py` re-synced from `e448a8d`).
-`branch_flow.py` and `test_branch_flow.py` match its copies except for the file they read
-(`.github/ainative-branches.txt`). `ai_review.py` differs only in its authentication (an Entra token) and
+This folder is the source of the GitHub pipeline; it lives in AINativePipelines next to the Azure DevOps one.
+`tools/ac_trace.py`, `check_spec_gate.py`, `coverage_gate.py`, their tests and `review/` are copies of
+AINativePipelines' own files, and `branch_flow.py` and `test_branch_flow.py` differ only in the file they read
+(`.github/ainative-branches.txt`): `tools/test_github_copy.py` at the AINativePipelines root fails when a copy
+drifts. `ai_review.py`, its test and `ai-review-prompt.md` are GitHub versions (Entra token, `gh_pr.py`) and
+are not yet in step with the Azure DevOps fixes since the seed. `ai_review.py` differs only in its authentication (an Entra token) and
 where it reads the previous review (`gh_pr.py`). A fix lands in AINativePipelines first, then here; AINativeKit
 pins the copies it vendors by hash (`tests/pinned_scripts.json`).
 

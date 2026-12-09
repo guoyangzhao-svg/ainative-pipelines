@@ -112,10 +112,27 @@ def main():
     flow_lines = [line.strip() for line in text.splitlines()
                   if "SPEC_GATE_RELEASE_FLOW" in line and not line.strip().startswith("#")]
     computed = [line.strip() for line in text.splitlines() if line.strip().startswith("FLOW=")]
+    gate_env = next((s.get("env") or {} for s in steps(wf["jobs"]["spec_gate"]) if "check_spec_gate" in s.get("run", "")), {})
+    check("spec_gate says whether the PR comes from a fork",
+          gate_env.get("SPEC_GATE_FROM_FORK") == "${{ github.event.pull_request.head.repo.full_name != github.repository }}",
+          gate_env.get("SPEC_GATE_FROM_FORK"))
     check("spec_gate takes the release flow from the target branch's branch file",
           flow_lines == ['export SPEC_GATE_RELEASE_FLOW="$FLOW"']
           and computed == ['FLOW="$(python3 "$KIT/branch_flow.py" "$SYSTEM_PULLREQUEST_TARGETBRANCH")"'],
           (flow_lines, computed))
+    # gitleaks reads .gitleaks.toml and .gitleaksignore from the folder it scans, the PR checkout: a PR could
+    # allowlist its own secret (proven on a scratch PR). The scan takes them from the target branch only.
+    scan = [s for s in steps(wf["jobs"]["checks"]) if "gitleaks" in s.get("run", "")]
+    lines = [line.strip() for line in (scan[0]["run"] if len(scan) == 1 else "").splitlines()]
+    at = {key: next((i for i, line in enumerate(lines) if key in line), -1)
+          for key in ("secret_scan_config.py", "rm -f .gitleaks.toml .gitleaksignore", "gitleaks\" git ")}
+    call = " ".join(lines[at['gitleaks" git ']:])
+    check("the secret scan takes its settings from the target branch, never the PR checkout",
+          len(scan) == 1 and -1 < at["secret_scan_config.py"] < at["rm -f .gitleaks.toml .gitleaksignore"]
+          < at['gitleaks" git '] and '"${BASE_REF:-}" "$SCAN"' in lines[at["secret_scan_config.py"]]
+          and '--config "$SCAN/gitleaks.toml"' in call and '--gitleaks-ignore-path "$SCAN/gitleaksignore"' in call
+          and '--log-opts="--text $RANGE"' in call,
+          (at, call))
 
     for f in failures:
         print(f)

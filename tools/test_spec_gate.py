@@ -169,7 +169,9 @@ def main():
     print(f"[{'PASS' if ok else 'FAIL'}] {'bugfix skips the gate':<28} exit={code}")
     # Release PRs (l10n_service PRs 1124, 1162): the integration branch into the release branch carries only
     # changes that passed the gate in their own PRs, so the gate passes it without a spec folder.
-    flow = {"SPEC_GATE_RELEASE_FLOW": "AINative_Develop:main"}
+    flow = {"SPEC_GATE_RELEASE_FLOW": "AINative_Develop:main", "SPEC_GATE_FROM_FORK": "false"}
+    release = {"SYSTEM_PULLREQUEST_SOURCEBRANCH": "refs/heads/AINative_Develop",
+               "SYSTEM_PULLREQUEST_TARGETBRANCH": "refs/heads/main"}
     for name, env, want_code, want_text in [
         ("release PR passes", {**flow, "SYSTEM_PULLREQUEST_SOURCEBRANCH": "refs/heads/AINative_Develop",
                                "SYSTEM_PULLREQUEST_TARGETBRANCH": "refs/heads/main"}, 0, "Release PR"),
@@ -180,6 +182,12 @@ def main():
         ("back-merge from release gated", {**flow, "SYSTEM_PULLREQUEST_SOURCEBRANCH": "refs/heads/main",
                                            "SYSTEM_PULLREQUEST_TARGETBRANCH": "refs/heads/AINative_Develop"}, 1,
          "no spec"),
+        # A fork can name a branch like the integration branch: only a PR from this repo is a release PR.
+        ("release names from a fork gated", {**flow, **release, "SPEC_GATE_FROM_FORK": "true"}, 1, "no spec"),
+        ("Azure DevOps fork flag gated", {**flow, **release, "SPEC_GATE_FROM_FORK": "True"}, 1, "no spec"),
+        ("Azure DevOps same-repo flag passes", {**flow, **release, "SPEC_GATE_FROM_FORK": "False"}, 0,
+         "Release PR"),
+        ("no fork flag gated", {"SPEC_GATE_RELEASE_FLOW": "AINative_Develop:main", **release}, 1, "no spec"),
     ]:
         with tempfile.TemporaryDirectory() as root:
             code, out = run_gate(root, "Release 0.3.0\n", "src/app.py\n", env)
@@ -201,7 +209,8 @@ def main():
         computed = [line.strip() for line in template.splitlines() if line.strip().startswith("FLOW=")]
         ok = (flow_lines == ['export SPEC_GATE_RELEASE_FLOW="$FLOW"']
               and computed == ['FLOW="$(python3 "$KIT/branch_flow.py" "$(System.PullRequest.TargetBranchName)")"']
-              and "name: integrationBranch" not in template and "name: releaseBranch" not in template)
+              and "name: integrationBranch" not in template and "name: releaseBranch" not in template
+              and "SPEC_GATE_FROM_FORK: $(System.PullRequest.IsFork)" in template)
         failures += not ok
         print(f"[{'PASS' if ok else 'FAIL'}] {name:<28} {'' if ok else flow_lines}")
         cases.append(name)

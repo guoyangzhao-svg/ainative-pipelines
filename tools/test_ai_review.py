@@ -187,6 +187,26 @@ def main():
         check("conventions read from the target branch, not the PR checkout",
               "PR-EDITED CONVENTIONS" not in user, user[:300])
 
+        # A changed file linked to /proc/self/environ would send the job's token request values to the model
+        # (proven live on a scratch PR with a link to /etc/os-release). Same for a file in a linked folder.
+        with tempfile.TemporaryDirectory() as outside:
+            write(outside, "secret.txt", "SECRET-OUTSIDE")
+            try:
+                os.symlink(os.path.join(outside, "secret.txt"), os.path.join(root, "src", "notes.txt"))
+                os.symlink(outside, os.path.join(root, "linked"), target_is_directory=True)
+                linked = True
+            except (OSError, NotImplementedError):
+                linked = False  # Windows without the symlink privilege; the CI runner is Linux
+            if linked:
+                for rel in ("src/notes.txt", "linked/secret.txt"):
+                    _, user, omitted, _ = build_prompt(kit, root, body, "", [rel], max_chars=100_000, show=target)
+                    check(f"a changed file reached through a link is not read: {rel}",
+                          "SECRET-OUTSIDE" not in user and omitted == [rel], omitted)
+                os.remove(os.path.join(root, "src", "notes.txt"))
+                os.remove(os.path.join(root, "linked"))
+            else:
+                print("[skip] link checks: this machine cannot create symlinks")
+
         _, user, omitted, _ = build_prompt(kit, root, body, "DIFF", ["src/a.py", "src/b.py"], max_chars=2_000,
                                         show=target)
         check("big file omitted, diff kept, truncation stated",
