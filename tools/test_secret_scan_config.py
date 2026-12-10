@@ -107,6 +107,20 @@ def main():
         check("a line the PR adds with an inline allow comment fails", code == 1 and "src/app.py" in stderr,
               (code, stderr))
 
+        # The report names the file and line, never the line's text: CI logs are outside gitleaks' redaction, and the
+        # line is one that carries a secret the comment would hide.
+        secret = "SyntheticSecretValue7Kq2Vx9Lm4Pz8Rt"
+        repo = repo_with(root, "pr-inline-leak", {}, [{"src/app.py": f'x = 1\ny = 2\ntoken = "{secret}"  # {ALLOW}\n'}])
+        code, stdout, stderr = run(repo, "main", os.path.join(root, "out-inline-leak"))
+        check("the report gives file and line, not the line's text",
+              code == 1 and "src/app.py:3" in stderr and secret not in stderr + stdout, (code, stderr))
+        repo = repo_with(root, "pr-inline-two", {"src/app.py": "a\nb\nc\nd\n"},
+                         [{"src/app.py": f"a\nnew1  # {ALLOW}\nb\nc\nnew2  # {ALLOW}\n"}])
+        code, _, stderr = run(repo, "main", os.path.join(root, "out-inline-two"))
+        check("line numbers follow the new file across removed and kept lines",
+              code == 1 and "src/app.py:2" in stderr and "src/app.py:5" in stderr and "new1" not in stderr,
+              (code, stderr))
+
         # An added line starting with "++ " reads as "+++ " in the patch, like a file header: still content.
         repo = repo_with(root, "pr-plusplus", {}, [{"src/app.py": f"++ x  # {ALLOW}\n"}])
         code, _, stderr = run(repo, "main", os.path.join(root, "out-plusplus"))
@@ -119,6 +133,13 @@ def main():
         code, _, stderr = run(repo, "main", os.path.join(root, "out-u2028"))
         check("a line break git does not see cannot end the hunk early", code == 1 and "src/app.py" in stderr,
               (code, stderr))
+
+        # With diff.suppressBlankEmpty a blank context line is printed as an empty line; it must not end the hunk.
+        repo = repo_with(root, "pr-blank-context", {"src/app.py": "a\n\nb\n"},
+                         [{"src/app.py": f"a\n\nb\nkey = 1  # {ALLOW}\n"}])
+        git(repo, "config", "diff.suppressBlankEmpty", "true")
+        code, _, stderr = run(repo, "main", os.path.join(root, "out-blank-context"))
+        check("a blank context line does not end the hunk", code == 1 and "src/app.py:4" in stderr, (code, stderr))
 
         # The PR's .gitattributes marks every file binary, so a plain patch would show no lines at all.
         repo = repo_with(root, "pr-binary", {}, [{".gitattributes": "* -diff\n",
@@ -170,6 +191,20 @@ def main():
         code, _, stderr = run(repo, "main", os.path.join(root, "out-folder"))
         check("a folder named .gitleaks.toml on the target branch fails", code == 2 and "not a regular file" in stderr,
               (code, stderr))
+
+        # Defaults only when the target branch has no such file. A file git cannot read (a missing object in a
+        # damaged or partial clone) must fail the scan, not quietly become default rules or an empty config.
+        for name, setting, what in (("blob-config", ".gitleaks.toml", "blob"), ("blob-ignore", ".gitleaksignore", "blob"),
+                                    ("tree", ".gitleaks.toml", "tree")):
+            repo = repo_with(root, f"unreadable-{name}", target, [{"a.txt": "a\n"}])
+            oid = git(repo, "rev-parse", f"origin/main:{setting}" if what == "blob" else "origin/main^{tree}")
+            loose = os.path.join(repo, ".git", "objects", oid[:2], oid[2:])
+            os.chmod(loose, 0o644)  # git writes objects read-only, which Windows will not delete
+            os.remove(loose)
+            out = os.path.join(root, f"out-unreadable-{name}")
+            code, _, stderr = run(repo, "main", out)
+            check(f"an unreadable {what} for {setting} on the target branch fails",
+                  code == 2 and not os.path.exists(os.path.join(out, "gitleaks.toml")), (code, stderr))
 
         repo = repo_with(root, "plain", {}, [{"a.txt": "a\n"}])
         for bad in ("-x", "ma..in"):
