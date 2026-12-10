@@ -13,10 +13,13 @@ from a patch, so lines are read with --text; the pipelines pass --text to gitlea
 A target .gitleaks.toml that sets [extend] path is refused: gitleaks resolves that path in the folder it scans,
 the PR checkout, so the PR could rewrite the extended file. Use [extend] useDefault = true and rules inline.
 With an empty <target-branch> (not a PR build) the settings come from HEAD and no line is checked.
+Defaults are used only when git confirms the target branch has no such file; a file git cannot read fails the
+run. A rejected line is reported as file, line and commit, never its text: this log is not redacted like gitleaks'.
 Usage: secret_scan_config.py <target-branch> <out-dir>   (run in the PR checkout; refs/heads/ is accepted and dropped)
 Exit: 0 settings written, 1 a line the PR adds carries an inline allow comment, 2 usage or git error."""
 
 import os
+import re
 import subprocess
 import sys
 import tomllib
@@ -24,6 +27,7 @@ import tomllib
 CONFIG, IGNORE = ".gitleaks.toml", ".gitleaksignore"
 DEFAULT_CONFIG = b"[extend]\nuseDefault = true\n"
 ALLOW = "gitleaks" + ":allow"  # spelled in two parts so this file never carries the comment itself
+HUNK = re.compile(r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 USAGE = "Usage: secret_scan_config.py <target-branch> <out-dir>   (run in the PR checkout; refs/heads/ is accepted and dropped)"
 
 
@@ -37,15 +41,21 @@ def valid_branch(name):
 
 
 def at(ref, path):
-    """The bytes of `path` at `ref`, or None when `ref` has no such path. A path that is not a file raises
-    ValueError: a folder or a link named like the setting must not quietly become 'no setting'."""
-    kind = git("cat-file", "-t", f"{ref}:{path}")
-    if kind.returncode != 0:
+    """The bytes of `path` at `ref`, or None when git lists no such path at `ref`. A path that is not a regular
+    file raises ValueError, and a listing or read git cannot complete (a missing object in a damaged or partial
+    clone) raises RuntimeError: neither may quietly become 'no setting' (default rules) or an empty config."""
+    listed = git("ls-tree", "-z", ref, "--", path)
+    if listed.returncode != 0:
+        raise RuntimeError(f"cannot list {path} on {ref}: {listed.stderr.decode('utf-8', 'replace').strip()}")
+    if not listed.stdout:
         return None
-    mode = git("ls-tree", ref, "--", path).stdout.decode("utf-8", "replace").split(" ", 1)[0]
-    if kind.stdout.strip() != b"blob" or mode not in ("100644", "100755"):
+    meta = listed.stdout.split(b"\t", 1)[0].decode("ascii", "replace").split()
+    if len(meta) != 3 or meta[1] != "blob" or meta[0] not in ("100644", "100755"):
         raise ValueError(f"{path} on {ref} is not a regular file")
-    return git("cat-file", "blob", f"{ref}:{path}").stdout
+    blob = git("cat-file", "blob", meta[2])
+    if blob.returncode != 0:
+        raise RuntimeError(f"cannot read {path} on {ref}: {blob.stderr.decode('utf-8', 'replace').strip()}")
+    return blob.stdout
 
 
 def key_paths(table, prefix=()):
@@ -74,24 +84,38 @@ def check_config(config, ref):
 
 
 def allow_lines(ref):
-    """'<file>: <line>' for each line the commits in ref..HEAD add that carries the inline allow comment. Only
-    hunk lines count as content: an added line that starts with "++ " looks like a file header in the patch. Lines
-    split at \n only, as git and gitleaks split them: str.splitlines() also splits at \u2028, \x85 or \r, so a
-    line holding "\u2028diff --git" would end the hunk early and hide the next added line."""
-    p = git("log", "-p", "--text", "--no-merges", "--no-color", "--no-ext-diff", "--no-textconv", "--format=",
-            f"{ref}..HEAD")
+    """'<file>:<line> (commit <hash>)' for each line the commits in ref..HEAD add that carries the inline allow
+    comment; the line number is in the file as that commit left it. Never the line's text: it is a line whose secret
+    the comment would hide, and this log is not redacted. A hunk is read for exactly the line counts its @@ header
+    gives, so no content line can pose as a header: not an added line that starts with "++ ", nor a blank context
+    line (diff.suppressBlankEmpty). Lines split at \n only, as git and gitleaks split them: str.splitlines() also
+    splits at \u2028, \x85 or \r, which would miscount the hunk."""
+    p = git("-c", "diff.suppressBlankEmpty=false", "log", "-p", "--text", "--no-merges", "--no-color",
+            "--no-ext-diff", "--no-textconv", "--format=commit %h", f"{ref}..HEAD")
     if p.returncode != 0:
         raise RuntimeError(p.stderr.decode("utf-8", "replace").strip() or f"git log {ref}..HEAD failed")
-    found, current, in_hunk = [], "?", False
+    found, commit, current, old_left, new_left, number = [], "?", "?", 0, 0, 0
     for line in p.stdout.decode("utf-8", "replace").split("\n"):
-        if line.startswith("diff --git "):
-            in_hunk = False
-        elif line.startswith("@@"):
-            in_hunk = True
-        elif not in_hunk and line.startswith("+++ "):
+        if old_left > 0 or new_left > 0:
+            tag = line[:1]
+            if tag == "+":
+                if ALLOW in line:
+                    found.append(f"{current}:{number} (commit {commit})")
+                number, new_left = number + 1, new_left - 1
+            elif tag == "-":
+                old_left -= 1
+            elif tag != "\\":  # a context line (" ", or "" when blank)
+                number, old_left, new_left = number + 1, old_left - 1, new_left - 1
+            continue
+        hunk = HUNK.match(line)
+        if hunk:
+            old_left, number, new_left = int(hunk.group(1) or 1), int(hunk.group(2)), int(hunk.group(3) or 1)
+        elif line.startswith("commit "):
+            commit = line[7:].strip()
+        elif line.startswith("diff --git "):
+            current = "?"
+        elif line.startswith("+++ "):
             current = line[6:] if line.startswith("+++ b/") else line[4:]
-        elif in_hunk and line.startswith("+") and ALLOW in line:
-            found.append(f"{current}: {line[1:].strip()[:120]}")
     return found
 
 
@@ -130,7 +154,8 @@ def main(argv):
         for path in changed:
             print(f"Note: this PR changes {path}; this scan uses the copy on {target}, and the change applies once merged")
     if found:
-        print(f"ERROR: lines this PR adds carry an inline {ALLOW} comment, which would hide them from the secret scan:",
+        print(f"ERROR: lines this PR adds carry an inline {ALLOW} comment, which would hide them from the secret scan "
+              "(their text is not shown):",
               file=sys.stderr)
         for hit in found:
             print(f"  {hit}", file=sys.stderr)
